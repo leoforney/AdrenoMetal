@@ -1411,9 +1411,27 @@ NB_RESOURCE_SPI
  if(isPvrtc(format))format=(MTLPixelFormat)pvrtcCarrier(format);
  return [self view:nmb_texture_new_view_swizzle(_handle,format,type,l,r,packedSwizzle(swizzle))];
 }
+static uint64_t pixelFormatBlockHeight(uint64_t fmt) {
+ if((fmt>=130 && fmt<=153) || (fmt>=170 && fmt<=180))return 4; // BC1..BC7, EAC/ETC2
+ if(fmt>=186 && fmt<=236) {
+  uint64_t base=(fmt>=222)?222:((fmt>=204)?204:186);
+  switch(fmt-base) {
+   case 0: case 1: return 4;  // 4x4, 5x4
+   case 2: case 3: case 6: case 9: return 5; // 5x5, 6x5, 8x5, 10x5
+   case 4: case 7: case 10: return 6; // 6x6, 8x6, 10x6
+   case 8: case 11: return 8; // 8x8, 10x8
+   case 12: case 13: return 10; // 10x10, 12x10
+   case 14: return 12; // 12x12
+   default: return 4;
+  }
+ }
+ return 1;
+}
 - (void)replaceRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice withBytes:(const void *)bytes bytesPerRow:(NSUInteger)row bytesPerImage:(NSUInteger)image {
  const uint64_t region[6]={r.origin.x,r.origin.y,r.origin.z,r.size.width,r.size.height,r.size.depth};
- const uint64_t length=(r.size.depth>1?image*(r.size.depth-1):0)+row*r.size.height;
+ const uint64_t bh=pixelFormatBlockHeight(_descriptor.format);
+ const uint64_t rowCount=(r.size.height+bh-1)/bh;
+ const uint64_t length=(r.size.depth>1?image*(r.size.depth-1):0)+row*rowCount;
  if(gLogTextures && textureLogTurn())
   GLOG(@"native-metal: texture-log %llu replaceRegion origin %lu,%lu size %lux%lu level %lu slice %lu rows %lu | texture %llux%llu fmt %llu "
         @"options %llx surface %u",(unsigned long long)gTexturesLogged.load(),(unsigned long)r.origin.x,(unsigned long)r.origin.y,
@@ -1438,11 +1456,15 @@ NB_RESOURCE_SPI
   NBLOG(@"native-metal: PVRTC replaceRegion refused: %@",lastError());
 }
 - (void)replaceRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level withBytes:(const void *)bytes bytesPerRow:(NSUInteger)row {
- [self replaceRegion:r mipmapLevel:level slice:0 withBytes:bytes bytesPerRow:row bytesPerImage:row*r.size.height];
+ const uint64_t bh=pixelFormatBlockHeight(_descriptor.format);
+ const uint64_t rowCount=(r.size.height+bh-1)/bh;
+ [self replaceRegion:r mipmapLevel:level slice:0 withBytes:bytes bytesPerRow:row bytesPerImage:row*rowCount];
 }
 - (void)getBytes:(void *)bytes bytesPerRow:(NSUInteger)row bytesPerImage:(NSUInteger)image fromRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice {
  const uint64_t region[6]={r.origin.x,r.origin.y,r.origin.z,r.size.width,r.size.height,r.size.depth};
- const uint64_t length=(r.size.depth>1?image*(r.size.depth-1):0)+row*r.size.height;
+ const uint64_t bh=pixelFormatBlockHeight(_descriptor.format);
+ const uint64_t rowCount=(r.size.height+bh-1)/bh;
+ const uint64_t length=(r.size.depth>1?image*(r.size.depth-1):0)+row*rowCount;
  if(!nmb_texture_get_bytes(_handle,bytes,row,image,length,region,level,slice))NBLOG(@"native-metal: getBytes refused: %@",lastError());
 }
 - (void)getBytes:(void *)bytes bytesPerRow:(NSUInteger)row fromRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level {
