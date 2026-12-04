@@ -4353,6 +4353,12 @@ static void fillBaseLimits(id device);
 - (NSUInteger)iosurfaceReadOnlyTextureAlignmentBytes {
  return ((NSUInteger (*)(id,SEL,NSUInteger))objc_msgSend)(self,sel_registerName("minimumLinearTextureAlignmentForPixelFormat:"),MTLPixelFormatRGBA16Float);
 }
+- (NSUInteger)iosurfaceTextureAlignmentBytes {
+ return [(id)self iosurfaceReadOnlyTextureAlignmentBytes];
+}
+- (NSUInteger)deviceLinearTextureAlignmentBytes {
+ return [(id)self iosurfaceReadOnlyTextureAlignmentBytes];
+}
 - (uint64_t)registryID {return gRegistryID;}
 - (NSUInteger)maxBufferLength {return nmb_device_max_buffer_length(gDevice);}
 - (BOOL)hasUnifiedMemory {return YES;}
@@ -4478,6 +4484,14 @@ static void fillBaseLimits(id device);
  if(!handle){NBLOG(@"native-metal: command queue refused: %@",lastError());return nil;}
  if(iconMetalTrace()) {static std::atomic<bool> seen{false};if(!seen.exchange(true))iconMetalText("metal-queue allocated from client MTLDevice");}
  NBQueue *queue=[NBQueue new];queue.handle=handle;return (id<MTLCommandQueue>)queue;
+}
+- (id<MTLCommandQueue>)newCommandQueueWithDescriptor:(id)descriptor {
+ NSUInteger count=0;
+ if(descriptor && [descriptor respondsToSelector:sel_registerName("maxCommandBufferCount")]) {
+  count=((NSUInteger (*)(id,SEL))objc_msgSend)(descriptor,sel_registerName("maxCommandBufferCount"));
+ }
+ return count?[(id<MTLDevice>)self newCommandQueueWithMaxCommandBufferCount:count]
+             :[(id<MTLDevice>)self newCommandQueue];
 }
 - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options {
  NmbBuffer *handle=nmb_buffer_new(gDevice,length,options,nullptr);
