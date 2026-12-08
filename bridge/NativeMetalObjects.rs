@@ -196,7 +196,11 @@ fn record_hash(bytes: &[u8]) -> u64 {
 impl PipelineRecords {
     /// `None` where the directory takes no file (a sandbox's read-only cache) or the program has no name.
     fn open(cache: &str) -> Option<PipelineRecords> {
-        let name = std::env::current_exe().ok()?.file_stem()?.to_string_lossy().into_owned();
+        let name = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "xnu_supervisor".to_owned());
         let path = PathBuf::from(cache).join(format!("pipeline-records-{name}.bin"));
         let kept = std::fs::read(&path).unwrap_or_default();
         let (mut seen, mut earlier) = (std::collections::HashSet::new(), Vec::new());
@@ -263,6 +267,11 @@ pub unsafe extern "C" fn nmb_device_open(loader: *const c_char, cache: *const c_
         options.loader = Some(PathBuf::from(loader.to_string_lossy().into_owned()));
         options.shader_cache = metal2vulkan_runtime::ShaderCacheOptions::in_directory(cache.to_string_lossy().into_owned());
         options.messages = Some(MessageSink::new(observe_message));
+        // Answer GPU times from the host clock on Fuchsia: eliminates per-command-buffer
+        // timestamp query resets, vkCmdWriteTimestamp, and synchronous vkGetQueryPoolResults /
+        // vkGetCalibratedTimestamps round-trips over gfxstream (and single-queue Fuchsia does not
+        // use adaptive queue sharing anyway).
+        options.gpu_times_from_host = true;
         // A texture over host pages or a buffer whose rows lie apart is an image over the bytes, rendered or written too: the window
         // server's surfaces and padded framebuffers (3048x2032 BGRA8 at 12288-byte rows, int-251) were otherwise copied in and out of a
         // shadow image every pass.
@@ -284,7 +293,33 @@ pub unsafe extern "C" fn nmb_device_open(loader: *const c_char, cache: *const c_
         // Every texture given a shadow image is announced with why no image aliases its bytes (`shadow.log`).
         options.announce_each.insert(metal2vulkan_runtime::Degradation::ShadowedTexture);
         let _ = SHADOW_LOG.set(PathBuf::from(cache.to_string_lossy().into_owned()).join("shadow.log"));
-        let device = Device::system_default_with(&options).map_err(e("device"))?;
+        // Request Vulkan 1.3 when the loader supports it (unlocking core format_feature_flags2 for
+        // VK_NV_linear_color_attachment and imageRobustness), falling back cleanly to Vulkan 1.2.
+        options.instance_api_version = Some(metal2vulkan::vk::ApiVersion::V1_3);
+        let device = match Device::system_default_with(&options) {
+            Ok(device) => device,
+            Err(metal2vulkan_runtime::Error::InstanceApiVersion(_)) => {
+                options.instance_api_version = None;
+                Device::system_default_with(&options).map_err(e("device"))?
+            }
+            Err(err) => return Err(e("device")(err)),
+        };
+        {
+            let props = device.properties();
+            let desc = &props.description;
+            eprintln!(
+                "[M2V-DEV] name={:?} api={}.{} driver={:?} unified={} push_desc={} gpl={} linear_color={} rba2={}",
+                device.name(),
+                desc.api_version.major,
+                desc.api_version.minor,
+                desc.driver_id,
+                props.has_unified_memory,
+                device.enables_extension(c"VK_KHR_push_descriptor"),
+                device.enables_extension(c"VK_EXT_graphics_pipeline_library"),
+                device.enables_extension(c"VK_NV_linear_color_attachment"),
+                desc.features.contains(&metal2vulkan::device::VkFeature::RobustBufferAccess2),
+            );
+        }
         // No caller moves or detaches the pages of a no-copy buffer (the frontend has no rebind or detach): the encoders log no calls
         // to encode again and hold no surface's buffer per command, which every frame of the render server paid for.
         device.refuse_rebinds();
@@ -1203,7 +1238,77 @@ fn pages_identity(start: u64, length: u64) -> Option<u64> {
     Some(hash.finish())
 }
 
-#[cfg(not(target_vendor = "apple"))]
+#[cfg(target_os = "fuchsia")]
+fn host_mapping_table() -> &'static std::sync::Mutex<std::collections::BTreeMap<u64, (u64, u64)>> {
+    static TABLE: std::sync::OnceLock<std::sync::Mutex<std::collections::BTreeMap<u64, (u64, u64)>>> =
+        std::sync::OnceLock::new();
+    TABLE.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()))
+}
+
+/// Registers a host VMAR mapping `[start, start + length)` backed by Zircon VMO `identity` (`koid`)
+/// so `pages_identity` preserves live `host_aliases` across textures/buffers sharing an `IOSurface`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_note_host_mapping(start: u64, length: u64, identity: u64) {
+    #[cfg(target_os = "fuchsia")]
+    if start != 0 && length != 0 && identity != 0 {
+        let mut table = host_mapping_table().lock().unwrap_or_else(|e| e.into_inner());
+        table.insert(start, (length, identity));
+    }
+    #[cfg(not(target_os = "fuchsia"))]
+    let _ = (start, length, identity);
+}
+
+#[cfg(target_os = "fuchsia")]
+pub type BoxedDirtyPages =
+    std::sync::Arc<dyn metal2vulkan_runtime::DirtyPages<Watch = Box<dyn Send + Sync>>>;
+
+#[cfg(target_os = "fuchsia")]
+fn host_dirty_pages_table() -> &'static std::sync::Mutex<std::collections::HashMap<u64, (u64, BoxedDirtyPages)>> {
+    static TABLE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<u64, (u64, BoxedDirtyPages)>>,
+    > = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Registers a [`DirtyPages`] tracker for host mapping `[start, start + length)` so no-copy
+/// buffers imported at `start` automatically attach incremental dirty-page tracking.
+#[cfg(target_os = "fuchsia")]
+pub fn nmb_note_host_dirty_pages(start: u64, length: u64, source: BoxedDirtyPages) {
+    if start != 0 && length != 0 {
+        let mut table = host_dirty_pages_table().lock().unwrap_or_else(|e| e.into_inner());
+        table.insert(start, (length, source));
+    }
+}
+
+/// Unregisters a host VMAR mapping previously recorded with `nmb_note_host_mapping`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_forget_host_mapping(start: u64) {
+    #[cfg(target_os = "fuchsia")]
+    if start != 0 {
+        let mut table = host_mapping_table().lock().unwrap_or_else(|e| e.into_inner());
+        table.remove(&start);
+        let mut dirty = host_dirty_pages_table().lock().unwrap_or_else(|e| e.into_inner());
+        dirty.remove(&start);
+    }
+    #[cfg(not(target_os = "fuchsia"))]
+    let _ = start;
+}
+
+#[cfg(target_os = "fuchsia")]
+fn pages_identity(start: u64, length: u64) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    let end = start.checked_add(length)?;
+    let table = host_mapping_table().lock().unwrap_or_else(|e| e.into_inner());
+    let (&base, &(mapped_len, identity)) = table.range(..=start).next_back()?;
+    if end > base.checked_add(mapped_len)? {
+        return None;
+    }
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    (identity, start - base, length).hash(&mut hash);
+    Some(hash.finish())
+}
+
+#[cfg(not(any(target_vendor = "apple", target_os = "fuchsia")))]
 fn pages_identity(_: u64, _: u64) -> Option<u64> {
     None
 }
@@ -1229,7 +1334,16 @@ unsafe fn no_copy(device: *mut NmbDevice, pointer: *mut c_void, length: u64, opt
         // SAFETY: the caller's contract.
         let base = NonNull::new(pointer as *mut u8).ok_or("null memory")?;
         // SAFETY: the caller's contract.
-        let memory = unsafe { HostMemory::new(base) };
+        let mut memory = unsafe { HostMemory::new(base) };
+        #[cfg(target_os = "fuchsia")]
+        if let Some(source) = {
+            let table = host_dirty_pages_table().lock().unwrap_or_else(|e| e.into_inner());
+            table
+                .get(&(pointer as u64))
+                .and_then(|(mapped_len, src)| (length <= *mapped_len).then(|| std::sync::Arc::clone(src)))
+        } {
+            memory = memory.with_dirty_pages(source);
+        }
         let modes = options(options_word)?;
         // The runtime's live-import lookup and subsequent join are separate:
         // simultaneous first constructors can allocate distinct imports of the
@@ -1280,6 +1394,15 @@ unsafe fn no_copy(device: *mut NmbDevice, pointer: *mut c_void, length: u64, opt
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_buffer_release(buffer: *mut NmbBuffer) {
     release(buffer)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_buffer_clone(buffer: *const NmbBuffer) -> *mut NmbBuffer {
+    guard(std::ptr::null_mut(), || {
+        let buffer = get(buffer)?;
+        let cloned = buffer.0.live()?.clone();
+        Ok(boxed(NmbBuffer(Resource::fixed(cloned), buffer.1)))
+    })
 }
 
 #[unsafe(no_mangle)]
