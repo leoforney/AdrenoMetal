@@ -253,6 +253,28 @@ fn flow_bits() -> u32 {
     })
 }
 
+fn canonical_message_sink() -> MessageSink {
+    static SINK: std::sync::OnceLock<MessageSink> = std::sync::OnceLock::new();
+    SINK.get_or_init(|| MessageSink::new(observe_message)).clone()
+}
+
+type PipelineRecordHook = std::sync::Arc<dyn Fn(metal2vulkan_runtime::PipelineRecord) + Send + Sync>;
+
+fn canonical_pipeline_records(cache: &str) -> Option<(PipelineRecords, PipelineRecordHook)> {
+    static CACHE: std::sync::Mutex<Option<std::collections::HashMap<String, (PipelineRecords, PipelineRecordHook)>>> =
+        std::sync::Mutex::new(None);
+    let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(std::collections::HashMap::new);
+    if let Some(entry) = map.get(cache) {
+        return Some(entry.clone());
+    }
+    let records = PipelineRecords::open(cache)?;
+    let hook_records = records.clone();
+    let hook: PipelineRecordHook = std::sync::Arc::new(move |record| hook_records.keep(&record));
+    map.insert(cache.to_owned(), (records.clone(), hook.clone()));
+    Some((records, hook))
+}
+
 /// # Safety
 /// `loader` and `cache` are C strings.
 #[unsafe(no_mangle)]
@@ -263,10 +285,11 @@ pub unsafe extern "C" fn nmb_device_open(loader: *const c_char, cache: *const c_
         }
         // SAFETY: the caller's contract.
         let (loader, cache) = unsafe { (CStr::from_ptr(loader), CStr::from_ptr(cache)) };
+        let cache_str = cache.to_string_lossy().into_owned();
         let mut options = DeviceOptions::default();
         options.loader = Some(PathBuf::from(loader.to_string_lossy().into_owned()));
-        options.shader_cache = metal2vulkan_runtime::ShaderCacheOptions::in_directory(cache.to_string_lossy().into_owned());
-        options.messages = Some(MessageSink::new(observe_message));
+        options.shader_cache = metal2vulkan_runtime::ShaderCacheOptions::in_directory(cache_str.clone());
+        options.messages = Some(canonical_message_sink());
         // Answer GPU times from the host clock on Fuchsia: eliminates per-command-buffer
         // timestamp query resets, vkCmdWriteTimestamp, and synchronous vkGetQueryPoolResults /
         // vkGetCalibratedTimestamps round-trips over gfxstream (and single-queue Fuchsia does not
@@ -286,13 +309,16 @@ pub unsafe extern "C" fn nmb_device_open(loader: *const c_char, cache: *const c_
         if flow_bits() & 1 != 0 {
             options.policy.render_lowering = metal2vulkan::device::RenderLoweringPolicy::Worker;
         }
-        let records = (flow_bits() & 4 != 0).then(|| PipelineRecords::open(cache.to_string_lossy().as_ref())).flatten();
-        if let Some(records) = records.clone() {
-            options.pipeline_records = Some(std::sync::Arc::new(move |record| records.keep(&record)));
-        }
+        let records = (flow_bits() & 4 != 0).then(|| canonical_pipeline_records(&cache_str)).flatten();
+        let records = if let Some((records, hook)) = records {
+            options.pipeline_records = Some(hook);
+            Some(records)
+        } else {
+            None
+        };
         // Every texture given a shadow image is announced with why no image aliases its bytes (`shadow.log`).
         options.announce_each.insert(metal2vulkan_runtime::Degradation::ShadowedTexture);
-        let _ = SHADOW_LOG.set(PathBuf::from(cache.to_string_lossy().into_owned()).join("shadow.log"));
+        let _ = SHADOW_LOG.set(PathBuf::from(cache_str).join("shadow.log"));
         // Request Vulkan 1.3 when the loader supports it (unlocking core format_feature_flags2 for
         // VK_NV_linear_color_attachment and imageRobustness), falling back cleanly to Vulkan 1.2.
         options.instance_api_version = Some(metal2vulkan::vk::ApiVersion::V1_3);
@@ -326,7 +352,10 @@ pub unsafe extern "C" fn nmb_device_open(loader: *const c_char, cache: *const c_
         // What this program made in earlier processes is made again in the background, below every other making. The shader cache's own
         // capacity bounds the data, so the pass takes no budget of its own.
         if let Some(records) = records {
-            device.warm(records.take_earlier(), u64::MAX);
+            let earlier = records.take_earlier();
+            if !earlier.is_empty() {
+                device.warm(earlier, u64::MAX);
+            }
         }
         let purge = Purge::new(&device);
         Ok(boxed(NmbDevice(device, std::sync::OnceLock::new(), std::sync::Mutex::default(), purge)))
@@ -960,19 +989,31 @@ const TARGET_FAMILIES: [GpuFamily; 5] =
 pub extern "C" fn nmb_device_family_waivers(device: *const NmbDevice, out: *mut c_char, size: usize) -> usize {
     guard(0, || {
         let d = &get(device)?.0;
-        let mut text = String::new();
-        for family in TARGET_FAMILIES {
-            let blockers = d.family_blockers(family);
-            text += &format!("{family:?} {}:", blockers.len());
-            for r in &blockers {
-                text += &format!(" {}", r.row.label());
-                if let FamilyRow::Format(_, capability) = r.row {
-                    text += &format!("/{capability:?}");
+        static LOG_WAIVERS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let enabled = *LOG_WAIVERS.get_or_init(|| {
+            std::env::var_os("NATIVE_METAL_LOG_WAIVERS").is_some_and(|v| v == "1")
+        });
+        static CACHED_WAIVERS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        let text: &str = if !enabled {
+            ""
+        } else {
+            CACHED_WAIVERS.get_or_init(|| {
+                let mut text = String::new();
+                for family in TARGET_FAMILIES {
+                    let blockers = d.family_blockers(family);
+                    text += &format!("{family:?} {}:", blockers.len());
+                    for r in &blockers {
+                        text += &format!(" {}", r.row.label());
+                        if let FamilyRow::Format(_, capability) = r.row {
+                            text += &format!("/{capability:?}");
+                        }
+                        text += ";";
+                    }
+                    text.push('\n');
                 }
-                text += ";";
-            }
-            text.push('\n');
-        }
+                text
+            })
+        };
         if !out.is_null() && size > 0 {
             let n = text.len().min(size - 1);
             // SAFETY: `out` holds `size` bytes (the caller's contract).
@@ -1026,9 +1067,12 @@ fn device_answer(device: &NmbDevice, selector: &str, arg: u64) -> Result<u64, St
         "supportsSamplerReductionMode" => gap(p.supports_sampler_reduction_mode())?,
         // Apple's SIMD-group functions: the family's SIMD-scoped barrier and permute rows are exact on the device.
         "supportsSIMDGroup" => {
-            let rows = d.family_rows(GpuFamily::Apple9);
-            let exact = |r: FeatureRow| rows.iter().any(|a| a.row == FamilyRow::Feature(r) && a.state == RowState::Exact);
-            (exact(FeatureRow::SimdBarrier) && exact(FeatureRow::SimdPermute)) as u64
+            static CACHED_SIMD_GROUP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+            *CACHED_SIMD_GROUP.get_or_init(|| {
+                let rows = d.family_rows(GpuFamily::Apple9);
+                let exact = |r: FeatureRow| rows.iter().any(|a| a.row == FamilyRow::Feature(r) && a.state == RowState::Exact);
+                (exact(FeatureRow::SimdBarrier) && exact(FeatureRow::SimdPermute)) as u64
+            })
         }
         "supportsYCBCRFormats12" => format_supported(PixelFormat::YCBCR124202P) as u64,
         "supportsYCBCRPackedFormats12" => format_supported(PixelFormat::YCBCR124202PPACKED) as u64,
@@ -2802,7 +2846,7 @@ pub extern "C" fn nmb_command_buffer_on_completed(command_buffer: *mut NmbComman
     guard(false, || {
         let handler = handler.ok_or("null handler")?;
         let context = Context(context);
-        get(command_buffer)?.0.add_completed_handler(Box::new(move |_| {
+        get(command_buffer)?.0.add_completion_seen_handler(Box::new(move |_| {
             let context = context;
             handler(context.0)
         })).map_err(e("completed handler"))?;
